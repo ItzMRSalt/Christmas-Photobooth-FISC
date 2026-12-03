@@ -1,0 +1,34 @@
+# Entorno virtual
+.venv/
+venv/
+
+# Credenciales
+.env
+.env.*
+!.env.example
+
+# Archivos de Python
+__pycache__/
+*.pyc
+*.pyo
+.pytest_cache/
+
+# Fotografias y estadisticas
+photos/
+statistics.json
+statistics.json.*
+
+# Respaldos
+backup*/
+*backup*
+*.zip
+
+# Lanzadores descartados
+*.bat
+Photobooth_Launcher.ps1
+
+# Archivos del sistema
+Thumbs.db
+.DS_Store
+.vscode/
+.idea/
