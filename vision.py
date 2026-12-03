@@ -3,6 +3,7 @@ import mediapipe as mp
 import numpy as np
 import random
 import time
+from collections import OrderedDict
 from pathlib import Path
 from mediapipe.tasks import python
 from mediapipe.tasks.python import vision
@@ -49,8 +50,17 @@ ACTIONS = {
     'OK': 'Cambiar filtro fotografico'
 }
 
-def overlay(frame, image, x, y, width, height):
-    image = cv2.resize(image, (max(1,width), max(1,height)))
+def overlay(frame, image, x, y, width, height, cache=None, name=None):
+    key = (name, width, height)
+    if cache is not None and key in cache:
+        image = cache[key]
+        cache.move_to_end(key)
+    else:
+        image = cv2.resize(image, (max(1,width), max(1,height)))
+        if cache is not None:
+            cache[key] = image
+            while len(cache) > 48 or sum(v.nbytes for v in cache.values()) > 24*1024*1024:
+                cache.popitem(last=False)
     h,w = frame.shape[:2]
     x1,y1,x2,y2 = max(0,x),max(0,y),min(w,x+width),min(h,y+height)
     if x1 >= x2 or y1 >= y2:
@@ -152,6 +162,19 @@ class VisionEngine:
         self.cascade = cv2.CascadeClassifier(str(BASE/'models/haarcascade_frontalface_default.xml'))
         if self.cascade.empty():
             raise RuntimeError('No se pudo cargar Haar Cascade')
+        self.face_detector = None
+        model = BASE / 'models' / 'blaze_face_full_range.tflite'
+        if model.is_file():
+            try:
+                self.face_detector = vision.FaceDetector.create_from_options(
+                    vision.FaceDetectorOptions(
+                        base_options=python.BaseOptions(model_asset_path=str(model)),
+                        running_mode=vision.RunningMode.VIDEO,
+                        min_detection_confidence=0.45,
+                        min_suppression_threshold=0.3))
+            except Exception as exc:
+                print('Face Detector no disponible:', type(exc).__name__)
+        print('Detector facial:', 'MediaPipe' if self.face_detector else 'Haar Cascade')
         self.filters = {}
         for name in PLACEMENT:
             image = cv2.imread(str(BASE/'static/filters'/f'{name}.png'),cv2.IMREAD_UNCHANGED)
@@ -170,10 +193,19 @@ class VisionEngine:
         self.last_action = -float('inf')
         self.photo_filter_id = 0
         self.wait_for_release = False
+        self.overlay_cache = OrderedDict()
+        self.visible_tracks = []
+        self.last_face_scan = -float("inf")
+        self.last_hand_scan = -float("inf")
+        self.hand_result = None
 
     def reset_session(self):
         self.photo_filter_id = 0
         self.tracks.clear()
+        self.visible_tracks = []
+        self.last_face_scan = -float("inf")
+        self.last_hand_scan = -float("inf")
+        self.hand_result = None
         self.candidate = 'None'
         self.fired = False
         self.last_action = time.monotonic()
@@ -181,6 +213,31 @@ class VisionEngine:
 
     def close(self):
         self.recognizer.close()
+        if self.face_detector is not None:
+            self.face_detector.close()
+
+    def detect_faces(self, frame, mp_image):
+        h, w = frame.shape[:2]
+        if self.face_detector is not None:
+            try:
+                result = self.face_detector.detect_for_video(mp_image, self.timestamp)
+                faces = []
+                for detection in result.detections:
+                    b = detection.bounding_box
+                    x, y = max(0, b.origin_x), max(0, b.origin_y)
+                    right = min(w, b.origin_x + b.width)
+                    bottom = min(h, b.origin_y + b.height)
+                    if right > x and bottom > y:
+                        faces.append((x, y, right-x, bottom-y))
+                return faces
+            except Exception as exc:
+                print('Face Detector fallo; usando Haar:', type(exc).__name__)
+                self.face_detector.close()
+                self.face_detector = None
+        gray = cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY)
+        gray = cv2.equalizeHist(gray)
+        return self.cascade.detectMultiScale(gray, scaleFactor=1.08,
+                                             minNeighbors=4, minSize=(26,26))
 
     def update_tracks(self, faces, now):
         self.tracks = {k:v for k,v in self.tracks.items() if now-v['seen'] < 1.0}
@@ -209,12 +266,26 @@ class VisionEngine:
 
     def process(self, frame, allow_effects=True):
         now=time.monotonic()
-        gray=cv2.cvtColor(frame,cv2.COLOR_BGR2GRAY)
-        faces=self.cascade.detectMultiScale(gray,scaleFactor=1.1,minNeighbors=5,minSize=(60,60))
-        tracks=self.update_tracks(faces,now)
-        rgb=cv2.cvtColor(frame,cv2.COLOR_BGR2RGB)
-        self.timestamp=max(self.timestamp+1,time.monotonic_ns()//1_000_000)
-        result=self.recognizer.recognize_for_video(mp.Image(image_format=mp.ImageFormat.SRGB,data=rgb),self.timestamp)
+        face_due = now-self.last_face_scan >= 0.075
+        hand_due = now-self.last_hand_scan >= 0.045 or self.hand_result is None
+        if face_due or hand_due:
+            h,w=frame.shape[:2]
+            scale=min(1.0, 960/w)
+            small=cv2.resize(frame,(round(w*scale),round(h*scale)),interpolation=cv2.INTER_AREA) if scale<1 else frame
+            sh,sw=small.shape[:2]
+            rgb=cv2.cvtColor(small,cv2.COLOR_BGR2RGB)
+            self.timestamp=max(self.timestamp+1,time.monotonic_ns()//1_000_000)
+            mp_image=mp.Image(image_format=mp.ImageFormat.SRGB,data=rgb)
+            if face_due:
+                faces=self.detect_faces(small,mp_image)
+                faces=[(round(x*w/sw),round(y*h/sh),round(bw*w/sw),round(bh*h/sh)) for x,y,bw,bh in faces]
+                self.visible_tracks=self.update_tracks(faces,now)
+                self.last_face_scan=now
+            if hand_due:
+                self.hand_result=self.recognizer.recognize_for_video(mp_image,self.timestamp)
+                self.last_hand_scan=now
+        tracks=self.visible_tracks
+        result=self.hand_result
         gesture = 'None'
         confidence = 0.0
         event = None
@@ -244,7 +315,7 @@ class VisionEngine:
                 gesture = 'None'
         if gesture!=self.candidate:
             self.candidate=gesture; self.candidate_since=now; self.fired=False
-        if gesture in ACTIONS and not self.fired and now-self.candidate_since>=GESTURE_HOLD_TIME and now-self.last_action>=GESTURE_COOLDOWN:
+        if hand_due and gesture in ACTIONS and not self.fired and now-self.candidate_since>=GESTURE_HOLD_TIME and now-self.last_action>=GESTURE_COOLDOWN:
             event=gesture; self.fired=True; self.last_action=now
             if event == 'Closed_Fist' and allow_effects:
                 for t in tracks:
@@ -265,7 +336,7 @@ class VisionEngine:
             for name in CHARACTERS[t['character']]:
                 scale,cx,cy,anchor=PLACEMENT[name]; image=self.filters[name]
                 width=max(1,round(w*scale)); height=max(1,round(width*image.shape[0]/image.shape[1]))
-                overlay(frame,image,round(x+w*cx-width/2),round(y+h*cy-height*anchor),width,height)
+                overlay(frame,image,round(x+w*cx-width/2),round(y+h*cy-height*anchor),width,height,self.overlay_cache,name)
         return frame, {
             'gesture': gesture,
             'confidence': confidence,
@@ -284,15 +355,20 @@ if __name__=='__main__':
     cap.set(cv2.CAP_PROP_FRAME_WIDTH,1280)
     cap.set(cv2.CAP_PROP_FRAME_HEIGHT,720)
     action='Esperando gesto'
+    fps=0.0
+    previous=time.monotonic()
     try:
         if not cap.isOpened(): raise RuntimeError('No se pudo abrir la camara')
         while True:
             ok,frame=cap.read()
             if not ok: break
             frame,info=engine.process(cv2.flip(frame,1))
+            current=time.monotonic()
+            fps=0.9*fps+0.1/max(current-previous,0.0001)
+            previous=current
             if info['event']:
                 action=ACTIONS[info['event']]; print(action)
-            cv2.putText(frame,f"{info['gesture']} {info['confidence']:.0%} | Faces: {info['faces']}",(15,30),cv2.FONT_HERSHEY_SIMPLEX,.65,(0,255,0),2)
+            cv2.putText(frame,f"{info['gesture']} {info['confidence']:.0%} | Faces: {info['faces']} | FPS: {fps:.1f}",(15,30),cv2.FONT_HERSHEY_SIMPLEX,.65,(0,255,0),2)
             cv2.putText(frame,action,(15,60),cv2.FONT_HERSHEY_SIMPLEX,.65,(0,255,0),2)
             cv2.putText(
                 frame,

@@ -32,3 +32,12 @@ Thumbs.db
 .DS_Store
 .vscode/
 .idea/
+
+# Firebase
+firebase_credentials.json
+serviceAccountKey.json
+*firebase-adminsdk*.json
+.firebase/
+firebase-debug*.log
+firestore-debug*.log
+node_modules/

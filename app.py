@@ -13,6 +13,13 @@ from photostrip import make_strip
 import numpy as np
 app=Flask(__name__)
 BASE=Path(__file__).resolve().parent
+from dotenv import load_dotenv
+load_dotenv(BASE/'.env')
+REGISTRATION_MODE=os.getenv('REGISTRATION_MODE','local').lower()
+if REGISTRATION_MODE not in ('local','global'): raise ValueError('REGISTRATION_MODE invalido')
+WEB_URL=os.getenv('FIREBASE_WEB_URL','https://christmas-photobooth-fisc1.web.app').rstrip('/')
+cloud_ready=None
+cloud_error=''
 lock=threading.RLock()
 state='menu'; photos=[]; pending=None; latest=None; deadline=0; frame_id=0; strip=None; error=''; jpeg=None
 mural_consent=False
@@ -24,7 +31,7 @@ IDLE_TIMEOUT = 60
 last_activity = time.monotonic()
 
 STATS_FILE=BASE/'statistics.json'
-KEYS=('registered','accepted','completed','cancelled','abandoned','sent','failed')
+KEYS=('registered','accepted','completed','cancelled','abandoned','sent','failed','group_sessions','people_registered','recipient_sent','recipient_failed')
 stats=dict.fromkeys(KEYS,0)
 stats_error=''
 camera_active=False
@@ -35,9 +42,9 @@ try:
 except Exception as exc:
     stats_error='No se pudieron cargar las estadisticas: '+str(exc)
 
-def bump(key):
+def bump(key, amount=1):
     global stats_error
-    stats[key]+=1
+    stats[key]+=amount
     try:
         tmp=STATS_FILE.with_suffix('.tmp')
         tmp.write_text(json.dumps(stats,indent=2),encoding='utf-8')
@@ -55,15 +62,36 @@ def reset():
     frame_id=0; photo_filter=PHOTO_FILTERS[0]; session_version+=1
     state="menu"; photos=[]; pending=None; strip=None; participant=None; mail_status=""; token=secrets.token_urlsafe(24); reset_at=0
 
-def deliver(person,folder):
+def validate_people(rows):
+    if not isinstance(rows, list) or not 1 <= len(rows) <= 6: return None
+    people=[]; seen=set()
+    for row in rows:
+        if not isinstance(row, dict): return None
+        name=row.get('name'); email=row.get('email')
+        if not isinstance(name,str) or not isinstance(email,str): return None
+        name=name.strip(); email=email.strip()
+        if not name or len(name)>100 or len(email)>254 or not re.fullmatch(r'[^\s@]+@[^\s@]+\.[^\s@]+',email) or email.lower() in seen: return None
+        seen.add(email.lower()); people.append((name,email))
+    return tuple(people)
+
+def record_registration(people):
+    bump('registered'); bump('people_registered',len(people))
+    if len(people)>1: bump('group_sessions')
+
+def deliver(people,folder):
     global mail_status,reset_at
-    try:
-        send_photos(person[0],person[1],folder); result="Correo enviado correctamente"
-    except Exception as exc:
-        print("Error SMTP:",type(exc).__name__); result="No se pudo enviar. Guarda el photostrip o avisa al encargado."
+    sent=0
+    for name,email in people:
+        try:
+            send_photos(name,email,folder); sent+=1
+            with lock: bump('recipient_sent')
+        except Exception as exc:
+            print('Error SMTP:',type(exc).__name__)
+            with lock: bump('recipient_failed')
     with lock:
-        bump("sent" if result.startswith("Correo enviado") else "failed")
-        mail_status=result; reset_at=time.monotonic()+15 if result.startswith("Correo enviado") else 0
+        bump('sent' if sent==len(people) else 'failed')
+        mail_status=('Correo enviado correctamente' if sent==len(people) else f'Enviados {sent}/{len(people)}. Avisa al encargado.')
+        reset_at=time.monotonic()+15 if sent==len(people) else 0
 
 colors = [(35,35,185), (65,115,20), (170,95,25)]
 
@@ -167,6 +195,7 @@ ACTIVE_STATES = ('live', 'countdown', 'review')
 def worker():
     global latest,jpeg,state,pending,error,photo_filter,gesture,last_activity,camera_active
     cap=None; engine=None; seen_version=-1
+    last_encode=0.0; last_display=None
     try:
         engine=VisionEngine()
         while True:
@@ -201,6 +230,7 @@ def worker():
                 print('Camara activada')
             if seen_version!=version:
                 engine.reset_session(); seen_version=version
+                last_encode=0.0; last_display=None
             ok,img=cap.read()
             if not ok:
                 cap.release(); cap=None
@@ -222,8 +252,13 @@ def worker():
                 if state=='countdown' and time.monotonic()>=deadline:
                     pending=latest.copy(); state='review'; last_activity=time.monotonic()
                 display=pending if state=='review' else latest
-                ok,buf=cv2.imencode('.jpg',display)
-                if ok: jpeg=buf.tobytes()
+                now=time.monotonic()
+                frozen=state=='review'
+                if jpeg is None or (frozen and display is not last_display) or (not frozen and now-last_encode>=1/25):
+                    ok,buf=cv2.imencode('.jpg',display,[cv2.IMWRITE_JPEG_QUALITY,85])
+                    if ok:
+                        jpeg=buf.tobytes(); last_encode=now
+                last_display=display if frozen else None
     except Exception as e:
         with lock: error=str(e)
     finally:
@@ -233,21 +268,29 @@ def worker():
 
 @app.route('/')
 def home():
-    if request.remote_addr not in ('127.0.0.1','::1'): return render_template('register.html',token=token)
+    if request.remote_addr not in ('127.0.0.1','::1'):
+        if REGISTRATION_MODE=='global': abort(403)
+        return render_template('register.html',token=token)
     return render_template('booth.html')
 @app.route('/qr')
 def qr():
-    with lock: url=BASE_URL+'/register?t='+token
+    with lock:
+        if REGISTRATION_MODE=='global' and cloud_ready!=token: return '',503
+        url=(WEB_URL+'/?t=' if REGISTRATION_MODE=='global' else BASE_URL+'/register?t=')+token
     b=io.BytesIO(); qrcode.make(url).save(b,format='PNG'); return Response(b.getvalue(),mimetype='image/png',headers={'Cache-Control':'no-store'})
 @app.route('/register',methods=['GET','POST'])
 def register():
+    if REGISTRATION_MODE=='global': return 'Escanea el QR de la pantalla.',403
     with lock:
         if request.method=='GET': return render_template('register.html',token=request.args.get('t',''))
         global participant,state,mural_consent
         if state!='menu' or request.form.get('token')!=token: return render_template('register.html',message='Sesion ocupada o QR vencido. Escanea el QR actual.'),409
-        name=request.form.get('name','').strip(); email=request.form.get('email','').strip()
-        if not name or len(name)>100 or len(email)>254 or not re.fullmatch(r'[^\s@]+@[^\s@]+\.[^\s@]+',email) or request.form.get('consent')!='yes': return render_template('register.html',token=token,error='Revisa los datos y acepta el consentimiento.'),400
-        action('start'); participant=(name,email); mural_consent=request.form.get("mural_consent")=="yes"; bump("registered"); return render_template('register.html',message='Registro completado. Mira la pantalla del Photobooth.')
+        names=request.form.getlist('name'); emails=request.form.getlist('email')
+        people=validate_people([dict(name=n,email=e) for n,e in zip(names,emails)]) if len(names)==len(emails) else None
+        if not people or request.form.get('consent')!='yes': return render_template('register.html',token=token,error='Revisa los datos, correos distintos y consentimiento.'),400
+        action('start'); participant=people; mural_consent=request.form.get('mural_consent')=='yes'; record_registration(people)
+        return render_template('register.html',message='Registro completado. Mira la pantalla del Photobooth.')
+
 @app.before_request
 def protect_booth():
     if request.endpoint in ('video','status','command','preview','saved','qr','admin','admin_stats','mural','mural_list','mural_photo','manage_mural','manage_preview','reset_stats','export_stats','backup_photos') and request.remote_addr not in ('127.0.0.1','::1'): abort(403)
@@ -370,16 +413,19 @@ def mural_photo(session,name):
 @app.route('/video')
 def video():
     def stream():
+        previous=None
         while True:
             with lock:
                 if state not in ACTIVE_STATES: return
                 data=jpeg
-            if data: yield b'--frame\r\nContent-Type: image/jpeg\r\n\r\n'+data+b'\r\n'
-            time.sleep(.05)
+            if data and data is not previous:
+                previous=data
+                yield b'--frame\r\nContent-Type: image/jpeg\r\n\r\n'+data+b'\r\n'
+            time.sleep(.02)
     return Response(stream(),mimetype='multipart/x-mixed-replace; boundary=frame')
 @app.route('/status')
 def status():
-    with lock: return jsonify(state=state,count=len(photos),remaining=max(0,int(np.ceil(deadline-time.monotonic()))) if state=='countdown' else 0,strip=strip,error=error,mail_status=mail_status,qr_token=token,frame_number=frame_id+1,total_frames=TOTAL_FRAMES,photo_filter=photo_filter,gesture=gesture,idle_remaining=max(0,int(np.ceil(IDLE_TIMEOUT-(time.monotonic()-last_activity)))) if state in ("live","review") else None)
+    with lock: return jsonify(state=state,count=len(photos),remaining=max(0,int(np.ceil(deadline-time.monotonic()))) if state=='countdown' else 0,strip=strip,error=error,mail_status=mail_status,qr_token=token if REGISTRATION_MODE=='local' or cloud_ready==token else None,cloud_error=cloud_error,frame_number=frame_id+1,total_frames=TOTAL_FRAMES,photo_filter=photo_filter,gesture=gesture,idle_remaining=max(0,int(np.ceil(IDLE_TIMEOUT-(time.monotonic()-last_activity)))) if state in ("live","review") else None)
 @app.route('/action',methods=['POST'])
 def command():
     with lock:
@@ -393,5 +439,48 @@ def preview(i):
         ok,b=cv2.imencode('.jpg',photos[i]); return Response(b.tobytes(),mimetype='image/jpeg') if ok else ('',500)
 @app.route('/photos/<path:name>')
 def saved(name): return send_from_directory(BASE/'photos',name)
+def cloud_worker():
+    global cloud_ready, cloud_error, participant, mural_consent, token
+    from firebase_bridge import Bridge
+    bridge=None; opened=None; expires=0; cleanup_at=0
+    while True:
+        try:
+            if bridge is None:
+                bridge=Bridge(os.environ['FIREBASE_CREDENTIALS'],os.environ['FIREBASE_PROJECT_ID'])
+            with lock:
+                if state=='menu' and opened==token and time.monotonic()>=expires:
+                    token=secrets.token_urlsafe(24)
+                target=token if state=='menu' else None
+                if target!=opened: cloud_ready=None
+            if opened and opened!=target:
+                bridge.close(opened); opened=None
+            if time.monotonic()>=cleanup_at:
+                bridge.cleanup(); cleanup_at=time.monotonic()+60
+            if target and opened is None:
+                bridge.open(target); opened=target; expires=time.monotonic()+590
+            if target:
+                with lock:
+                    if state=='menu' and token==target: cloud_ready=target
+                data=bridge.read(target)
+                if data:
+                    people=validate_people(data.get('people'))
+                    valid=bool(people and data.get('consent') is True and type(data.get('mural')) is bool)
+                    # Close both documents atomically before accepting locally.
+                    bridge.close(target); opened=None
+                    with lock:
+                        cloud_ready=None
+                        if state=='menu' and token==target:
+                            if valid:
+                                action('start'); participant=people; mural_consent=data.get('mural') is True; record_registration(people)
+                            else: token=secrets.token_urlsafe(24)
+            with lock: cloud_error=''
+            time.sleep(3)
+        except Exception as exc:
+            print('Firebase:',type(exc).__name__)
+            with lock:
+                cloud_ready=None; cloud_error='Registro global no disponible. Reintentando...'
+            time.sleep(5)
+
 if __name__=='__main__':
-    threading.Thread(target=worker,daemon=True).start(); app.run(host='0.0.0.0',port=int(os.getenv('APP_PORT','5000')),threaded=True,use_reloader=False)
+    if REGISTRATION_MODE=='global': threading.Thread(target=cloud_worker,daemon=True).start()
+    threading.Thread(target=worker,daemon=True).start(); app.run(host='127.0.0.1' if REGISTRATION_MODE=='global' else '0.0.0.0',port=int(os.getenv('APP_PORT','5000')),threaded=True,use_reloader=False)

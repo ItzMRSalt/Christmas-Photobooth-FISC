@@ -1,0 +1,28 @@
+rules_version = '2';
+service cloud.firestore {
+ match /databases/{database}/documents {
+  function validPerson(p) {
+   return p is map && p.keys().hasAll(['name','email']) && p.keys().hasOnly(['name','email'])
+    && p.name is string && p.name.size() > 0 && p.name.size() <= 100
+    && p.email is string && p.email.size() <= 254 && p.email.matches('^[^ @]+@[^ @]+[.][^ @]+$');
+  }
+  match /submissions/{token} {
+   allow create: if request.auth != null
+    && token.matches('^[A-Za-z0-9_-]{32}$')
+    && exists(/databases/$(database)/documents/sessions/$(token))
+    && get(/databases/$(database)/documents/sessions/$(token)).data.expires > request.time
+    && request.resource.data.keys().hasAll(['people','consent','mural','created'])
+    && request.resource.data.keys().hasOnly(['people','consent','mural','created'])
+    && request.resource.data.people is list
+    && request.resource.data.people.size() >= 1 && request.resource.data.people.size() <= 6
+    && (request.resource.data.people.size() <= 0 || validPerson(request.resource.data.people[0]))
+    && (request.resource.data.people.size() <= 1 || validPerson(request.resource.data.people[1]))
+    && (request.resource.data.people.size() <= 2 || validPerson(request.resource.data.people[2]))
+    && (request.resource.data.people.size() <= 3 || validPerson(request.resource.data.people[3]))
+    && (request.resource.data.people.size() <= 4 || validPerson(request.resource.data.people[4]))
+    && (request.resource.data.people.size() <= 5 || validPerson(request.resource.data.people[5]))
+    && request.resource.data.consent == true && request.resource.data.mural is bool
+    && request.resource.data.created == request.time;
+  }
+ }
+}
